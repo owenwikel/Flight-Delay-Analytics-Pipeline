@@ -2,5 +2,7 @@ data/
 *.duckdb
 # Raw BTS downloads from download.py (already covered by data/ above, listed so it's explicit)
 data/raw/
+# NOAA weather downloads from weather_download.py
+data/raw/weather/
 # DuckDB's write-ahead log, created next to the .duckdb file while it's open
 *.duckdb.wal
