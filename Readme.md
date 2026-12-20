@@ -1,5 +1,7 @@
 # Flight Delay Prediction Pipeline
 
+[![tests](https://github.com/owenwikel/Flight-Delay-Analytics-Pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/owenwikel/Flight-Delay-Analytics-Pipeline/actions/workflows/tests.yml)
+
 An end-to-end project on 12 months of US domestic flight records (August 2025 to July 2026, about 7 million flights). It downloads the raw government data, loads it into a DuckDB star schema, analyzes delay patterns in SQL, and trains a model to predict whether a flight will arrive more than 15 minutes late, using only what is known before departure. It also measures how much airport weather would add. The final model is served by a FastAPI app in Docker, with a Streamlit page where anyone can pick a flight and see its delay risk.
 
 ## Data
@@ -97,6 +99,7 @@ The dashboard looks for the API at `http://127.0.0.1:8080`. Set `API_URL` to use
 ```bash
 curl -X POST http://127.0.0.1:8080/predict -H "Content-Type: application/json" \
   -d '{"carrier_code":"AA","origin_airport":"ORD","dest_airport":"LGA","dep_hour":17,"distance":733,"day_of_week":6,"is_holiday":false}'
+# -> {"p_delayed":0.39249701902165796}
 ```
 
 Optional:
@@ -104,6 +107,26 @@ Optional:
 - **Phase 4:** `python weather_download.py`, then run `07_weather.ipynb`.
 
 DuckDB allows only one writer at a time, so close other notebook kernels connected to `data/flights.duckdb` before running notebook 04. The scripts open it read-only.
+
+## Tests
+
+`test_app.py` has 6 tests for the `/predict` endpoint, using FastAPI's `TestClient`:
+
+- A valid flight returns 200 and a `p_delayed` probability between 0 and 1.
+- A request with a missing field is rejected with 422.
+- A field of the wrong type (`dep_hour: "abc"`) is rejected with 422.
+- An airport the model never saw (`XYZ`) still returns 200 with a probability.
+- The same flight sent twice gets exactly the same answer.
+- `GET /predict` is refused with 405, since the endpoint only accepts POST.
+
+GitHub Actions runs them on every push and pull request (`.github/workflows/tests.yml`). The tests don't use the real model: `conftest.py` fits a small model with the same pipeline as `train_model.py` on a few hundred synthetic flights and swaps it in. So CI needs no data and no model file, and the tests check the API's logic, not the model's accuracy.
+
+To run them locally:
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest
+```
 
 ## Project layout
 
@@ -125,6 +148,10 @@ Main/
   build_lookups.py          Phase 5: airline/airport names and route distances -> models/lookups.json
   dashboard.py              Phase 5: Streamlit page that calls the API
   requirements-dashboard.txt  dashboard dependencies (pinned), kept out of the API image
+  test_app.py               tests for the API's /predict endpoint
+  conftest.py               test setup: swaps in a small model fitted on synthetic flights
+  requirements-dev.txt      test dependencies (pinned)
+  .github/workflows/        GitHub Actions workflow that runs the tests (tests.yml)
   plots/                    Phase 1 figures
   data/                     CSVs, Parquet and flights.duckdb (not tracked)
   models/                   saved model, model_info.json, lookups.json (not tracked; rebuilt by the scripts)
@@ -141,7 +168,5 @@ Main/
 
 ## Next steps
 
-- **Tests:** unit tests for the date features and lookups, and an API contract test for `/predict`.
-- **CI:** run the tests and a Docker build on every push (for example with GitHub Actions).
 - **Deployment:** host the API and dashboard, add input validation (for example, `dep_hour` between 0 and 23), and add a health endpoint.
-- **Better features:** weather forecasts (not observed weather) and the late-arriving-aircraft signal.
+- **Better features:** a month or season feature, the delay of the incoming aircraft, and weather forecasts (not observed weather).
