@@ -136,8 +136,8 @@ def predict(flight):
     response = requests.post(f"{API_URL}/predict", json=flight, timeout=API_TIMEOUT)
     response.raise_for_status()   # turns a 4xx/5xx answer into an HTTPError
     answer = response.json()
-    # app.py currently names the field "P-delayed"; "p_delayed" is also
-    # accepted so the page keeps working if the API is changed to that name.
+    # app.py names the field "p_delayed". Older builds of the API called it
+    # "P-delayed", so that name is still accepted, e.g. from an old Docker image.
     for key in ("p_delayed", "P-delayed"):
         if key in answer:
             return float(answer[key])

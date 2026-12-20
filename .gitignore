@@ -8,3 +8,5 @@ data/raw/weather/
 *.duckdb.wal
 # Saved model and its info file from train_model.py (rebuild by running the script)
 models/
+# Python bytecode caches, recreated automatically
+__pycache__/

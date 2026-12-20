@@ -1,0 +1,4 @@
+pytest==9.2.0
+httpx==0.29.0
+# conftest.py reuses train_model.build_pipeline, and train_model.py imports duckdb at the top
+duckdb==1.5.6
