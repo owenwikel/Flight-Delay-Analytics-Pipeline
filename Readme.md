@@ -1,185 +1,147 @@
-# Flight Delay Analytics Pipeline
+# Flight Delay Prediction Pipeline
 
-A pipeline that turns raw US flight records into a queryable database, analyzes delay patterns, and (planned) predicts which flights will arrive late.
-
-**Status:** Phase 1 (cleaning, DuckDB, SQL analysis, plots on a one-month sample) and Phase 2 (12-month download, star schema, full-data SQL analysis) are complete. Later phases are listed under Roadmap.
+An end-to-end project on 12 months of US domestic flight records (August 2025 to July 2026, about 7 million flights). It downloads the raw government data, loads it into a DuckDB star schema, analyzes delay patterns in SQL, and trains a model to predict whether a flight will arrive more than 15 minutes late, using only what is known before departure. It also measures how much airport weather would add. The final model is served by a FastAPI app in Docker, with a Streamlit page where anyone can pick a flight and see its delay risk.
 
 ## Data
 
-US Bureau of Transportation Statistics (BTS), Reporting Carrier On-Time Performance. A flight counts as **delayed** if it arrived more than 15 minutes late. The raw data is not included in this repo.
+- **Flights:** US Bureau of Transportation Statistics (BTS), *Reporting Carrier On-Time Performance*, August 2025 to July 2026: 7,043,858 flights, 14 airlines, 359 airports. Lookup tables `L_UNIQUE_CARRIERS` and `L_AIRPORT` supply airline and airport names.
+- **Weather (Phase 4 only):** NOAA NCEI Local Climatological Data (LCD v2), hourly visibility, wind speed and precipitation at the 30 busiest origin airports.
+- **Target:** `delayed` = arrived more than 15 minutes late. Cancelled and diverted flights have no arrival time, so they are left out of the model (6,895,510 flights remain, overall delay rate 21.7%).
 
-- **Phase 1:** a 50,000-flight random sample (fixed seed) of July 2026.
-- **Phase 2:** all flights from 12 months, August 2025 to July 2026, with no sampling (7,043,858 flights).
+The raw data is not included in this repo. The scripts below download it.
 
-## Phase 1: July 2026 sample
+## Pipeline
 
-### What's done
+1. **Phase 1, a one-month sample** (notebooks 01 to 03): a 50,000-flight sample of July 2026, cleaned in pandas, loaded into DuckDB and explored with SQL and plots. My `delayed` flag came out at 27.4%, against 28.3% for BTS's own flag on the full month (a sample, and BTS uses 15+ minutes where I use more than 15).
+2. **Phase 2, a full year in a star schema** (`download.py`, notebooks 04 and 05): a cached download of all 12 months, then a DuckDB star schema (`fact_flights` with `dim_date`, `dim_carrier`, `dim_airport`) built straight from the CSVs, with key-uniqueness and orphan checks that stop the notebook if they fail. The SQL analysis covers delay and cancellation rates by airline, season, holiday and route. A Welch's t-test found no significant holiday effect (p = 0.75), and an index benchmark showed no speedup, so the index was dropped.
+3. **Phase 3, modeling** (notebook 06): seven pre-departure features (airline, origin, destination, scheduled departure hour, distance, day of week, federal holiday). Logistic regression and gradient boosting (scikit-learn `HistGradientBoostingClassifier`), both compared under time-ordered cross-validation so a model never trains on flights from after the ones it is scored on. Jun to Jul 2026 was held out and scored once.
+4. **Phase 4, does weather help?** (`weather_download.py`, notebook 07): hourly NOAA readings joined to flights at the 30 busiest origin airports. Flight times follow daylight saving time and LCD times don't, so they were aligned first. Then the same model was compared with and without three weather columns, on exactly the same rows.
+5. **Phase 5, serving** (`train_model.py`, `app.py`, `Dockerfile`, `build_lookups.py`, `dashboard.py`): the Phase 3 gradient boosting pipeline is retrained by a script and saved with joblib, served by a FastAPI `POST /predict` endpoint in Docker, and used by a Streamlit dashboard. The dashboard turns names and a date into the model's inputs and calls the API.
 
-- **Cleaning (pandas):** kept about 10 of 100+ columns; converted `FlightDate` to a datetime; built a 24-hour `dep_hour` from scheduled departure time, mapping the BTS value 2400 to hour 0; dropped cancelled and diverted flights (1,626 of 50,000, about 3.3%), since their arrival delay is null and would otherwise be counted as on time.
-- **Validation:** my `delayed` flag came out at 27.4% versus 28.3% for BTS's own `ArrDel15` flag on the full month. The small gap is expected: one is a sample, and BTS flags 15 minutes or more while mine is strictly over 15.
-- **Storage:** cleaned table saved to Parquet, loaded into DuckDB.
-- **SQL:** delay rate by airline, by origin airport (airports with at least 100 flights), and by scheduled departure hour.
-- **Leakage note:** `DepDelay` is kept for analysis but will not be a model input, because it is only known after the plane leaves.
+## Results
 
-### Findings (July 2026, 50k sample)
+All figures are from notebook outputs or `models/model_info.json`. AUC is ROC AUC: the chance the model scores a random delayed flight above a random on-time one (0.5 = guessing). **Precision at a 10% flag rate** means: flag the 10% riskiest flights, then check what share of them were really delayed. Compare it with the base rate.
 
-**Airline:** B6 had the highest delay rate (37.4%, 1679) and MQ the lowest (18.4%, 2328), a gap of 19.0 percentage points.
+### Phase 3: all airports, no weather
 
-**Airport:** Among airports with at least 100 flights, the 5 highest delay rates all belonged to airports with over 500 flights, and the 5 lowest to airports with under 200. This suggests larger airports run later, but I have not tested it beyond these extremes.
+Training data: Aug 2025 to May 2026, 5,688,277 flights. Time-ordered CV uses 5 `TimeSeriesSplit` folds.
 
-**Hour:** The delay rate generally rises from about 5 AM to 8 PM, then declines. Hours 0 to 4 have fewer than 100 flights, so their rates are too noisy to interpret and are marked on the chart.
-
-![Delay rate by airline](plots/delay_by_airline.png)
-![Delay rate by hour](plots/delay_by_hour.png)
-
-## Phase 2: Full 12 months, star schema
-
-### Download (`download.py`)
-
-- Downloads the BTS monthly zip for each month from August 2025 to July 2026, extracts the one CSV inside into `data/raw/`, and deletes the zip.
-- Also downloads two BTS lookup tables: `L_UNIQUE_CARRIERS` (airline code to name) and `L_AIRPORT` (airport code to "City, ST: Airport Name"). These are converted from Windows-1252 to UTF-8 so DuckDB can read them.
-- **Caching:** a file already in `data/raw/` is skipped, so re-running only downloads what is missing. Files are written as `.part` first and renamed only when complete, so a half-finished download is never treated as cached.
-- A month that BTS has not published yet (404) or a failed download is reported and skipped, and listed in a summary at the end.
-
-### Star schema (`04_build_schema.ipynb`)
-
-Built in DuckDB (`data/flights.duckdb`) directly from the CSVs, so the full year never has to be loaded into pandas.
-
-```
-                 dim_date
-                 (date)
-                    |
-                    | flight_date
-                    |
-dim_carrier ---- fact_flights ---- dim_airport
-(carrier_code)   carrier_code      (airport_code)
-                 origin_airport ------^
-                 dest_airport   ------^
-```
-
-- **`fact_flights`**, grain = one row per flight. Keys: `flight_date`, `carrier_code`, `origin_airport`, `dest_airport`. Measures: `dep_hour`, `dep_delay`, `arr_delay`, `delayed`, `cancelled`, `diverted`, `distance`.
-- **`dim_date`**, one row per calendar day: day of week, month, meteorological season, weekend flag, and US federal holiday flag (from pandas' `USFederalHolidayCalendar`, using the observed date when a holiday falls on a weekend).
-- **`dim_carrier`**, one row per airline that appears in the flights, with its name from `L_UNIQUE_CARRIERS`.
-- **`dim_airport`**, one row per airport that appears as an origin or destination, with city, state, and airport name parsed from `L_AIRPORT`. Both `origin_airport` and `dest_airport` reference this one table.
-
-**Different from Phase 1:** cancelled and diverted flights are kept. Their `arr_delay` and `delayed` are NULL, and the `cancelled` and `diverted` columns (1 = yes, 0 = no) let each query decide how to treat them. The cleaning rules for `dep_hour` and `delayed` are otherwise the same as Phase 1.
-
-**Sanity checks:**
-
-1. Row counts for each table, printed for comparison with rough expectations.
-2. Primary key uniqueness: each dimension key is unique and never NULL.
-3. Orphan check: every `fact_flights` key (date, carrier, origin airport, destination airport) has a matching dimension row, so no flights silently drop out of joins.
-
-Checks 2 and 3 use `assert`, so the notebook stops with an error if either fails.
-
-### Findings (Aug 2025 to Jul 2026, full data)
-
-From `05_sql_full.ipynb`. Delay rates are out of flights that arrived (cancelled and diverted flights have a NULL `delayed` value and are skipped). Cancellation rates are out of all flights. Overall delay rate: 21.7%.
-
-**By airline:**
-
-| Airline | Flights | Delay rate | Cancellation rate |
-|---|---:|---:|---:|
-| JetBlue Airways | 237,090 | 27.0% | 3.1% |
-| Spirit Air Lines | 117,136 | 26.6% | 3.9% |
-| Frontier Airlines Inc. | 209,405 | 26.2% | 1.9% |
-| Allegiant Air | 126,499 | 25.3% | 0.7% |
-| PSA Airlines Inc. | 242,215 | 25.3% | 4.3% |
-| American Airlines Inc. | 987,645 | 24.7% | 2.2% |
-| Southwest Airlines Co. | 1,389,951 | 22.7% | 0.9% |
-| Republic Airline | 363,168 | 20.7% | 4.1% |
-| SkyWest Airlines Inc. | 854,130 | 20.4% | 1.8% |
-| United Air Lines Inc. | 825,693 | 20.1% | 1.0% |
-| Alaska Airlines Inc. | 301,435 | 19.6% | 1.2% |
-| Envoy Air | 317,726 | 18.5% | 2.2% |
-| Delta Air Lines Inc. | 1,038,644 | 17.9% | 1.7% |
-| Hawaiian Airlines Inc. | 33,121 | 17.2% | 0.7% |
-
-As in the Phase 1 sample, JetBlue Airways has the highest delay rate (27.0%). PSA Airlines Inc. has the highest cancellation rate (4.3%), and JetBlue is in the top 4 for cancellation rate (3.1%).
-
-**By season:**
-
-| Season | Flights | Delay rate | Cancellation rate |
-|---|---:|---:|---:|
-| Summer | 1,841,925 | 24.9% | 1.8% |
-| Winter | 1,641,344 | 21.9% | 2.8% |
-| Spring | 1,821,756 | 21.3% | 1.6% |
-| Fall | 1,738,833 | 18.6% | 1.2% |
-
-Summer had the highest delay rate and Fall the lowest. Winter had the highest cancellation rate. The data covers one year, so each season appears once, and Summer combines Aug 2025 with Jun and Jul 2026.
-
-**Holidays vs. non-holidays:**
-
-| | Flights | Delay rate | Cancellation rate |
-|---|---:|---:|---:|
-| Holiday | 204,296 | 23.3% | 2.1% |
-| Non-holiday | 6,839,562 | 21.6% | 1.8% |
-
-These rates average all flights together, so busy days count more. To test the difference, I computed each day's delay rate and compared the 11 holidays with the 354 other days using Welch's t-test (α = 0.05):
-
-- Mean daily delay rate: 22.4% on holidays, 21.5% on other days.
-- t = 0.32, p = 0.75, so I fail to reject the null hypothesis. There is not sufficient evidence that holiday delay rates differ from regular days.
-- **Caveats:** there are only 11 holidays, and they are spread unevenly across seasons. This result means no difference was detected, not that holidays have no effect on delays.
-- `is_holiday` marks only the holiday itself, not nearby travel days. For example, 2025-11-30 (the Sunday after Thanksgiving) was 45.9% delayed but counts as a regular day.
-
-**Top routes** (routes with at least 365 flights, highest delay rate first):
-
-| Route | Flights | Delay rate | Cancellation rate |
-|---|---:|---:|---:|
-| Chicago (MDW) to San Francisco (SFO) | 485 | 50.6% | 1.2% |
-| Knoxville (TYS) to Fort Lauderdale (FLL) | 481 | 44.6% | 0.8% |
-| Dallas/Fort Worth (DFW) to Harrisburg (MDT) | 365 | 42.7% | 3.0% |
-| Chicago (ORD) to Eagle (EGE) | 413 | 41.6% | 3.6% |
-| Philadelphia (PHL) to Washington (DCA) | 789 | 40.4% | 4.3% |
-| Dallas (DAL) to Charlotte (CLT) | 377 | 40.3% | 1.1% |
-| Fort Lauderdale (FLL) to Asheville (AVL) | 659 | 40.1% | 1.1% |
-| Dallas/Fort Worth (DFW) to Buffalo (BUF) | 578 | 39.9% | 2.9% |
-| San Luis Obispo (SBP) to San Francisco (SFO) | 1,145 | 39.3% | 1.2% |
-| Arcata/Eureka (ACV) to San Francisco (SFO) | 1,292 | 39.0% | 2.9% |
-
-MDW to SFO had the highest delay rate (50.6%), more than double the overall rate of 21.7%. 3 of the top 10 routes end at SFO, and both Chicago airports (MDW and ORD) appear. These are patterns in the data, not evidence of what causes the delays.
-
-**Index benchmark:** I timed two queries 10 times each, before and after adding an index on `fact_flights(origin_airport, dest_airport)`, and compared the medians.
-
-| Query | Before index (s) | After index (s) |
+| Model | Mean CV AUC | SD |
 |---|---:|---:|
-| Routes (all 7M rows, grouped) | 0.168 | 0.160 |
-| Lookup (MDW to SFO only) | 0.023 | 0.023 |
+| Logistic regression | 0.640 | 0.015 |
+| Gradient boosting | 0.655 | 0.016 |
 
-The index gave no meaningful speedup for either query, so it was dropped. The routes query reads every row, so an index has nothing to skip. Even the lookup query, the case indexes are designed for, didn't improve. The likely reason is that DuckDB already skips irrelevant chunks of data without an index, but this was not tested (for example, with `EXPLAIN`).
+Gradient boosting beat logistic regression in all 5 folds, but only by 0.013 to 0.020 AUC per fold. Random (not time-ordered) CV gave logistic regression 0.652, which is slightly optimistic because the model could train on later flights.
+
+| Gradient boosting | Validation (trained Aug–Mar, scored Apr–May) | Held-out test (trained Aug–May, scored Jun–Jul) |
+|---|---:|---:|
+| AUC | 0.668 | **0.701** |
+| Precision at 10% flag rate | 37.8% | **52.2%** |
+| Base rate | 20.1% | 26.3% |
+| Lift | 1.9× | 2.0× |
+
+**Top delay drivers** (logistic regression coefficients):
+- Departure hour has the strongest effect. Flights at 5 to 8 AM are the least likely to be delayed, which fits delays building up through the day. On its own, departure hour scores AUC 0.613 on the training months and 0.659 on the test months.
+- Busy hubs as origin or destination raise the risk: ORD, LGA and SFO.
+- Some small airports also have large positive weights (EGE, HDN), but they have few flights, so those weights are noisy.
+
+### Phase 4: 30 busiest airports, with vs. without weather
+
+Both models used the same 4,426,815 flights: 3,656,545 for training (Aug–May) and 770,270 for testing (Jun–Jul). The 0.76% of flights with no matching weather reading were dropped. These numbers are not directly comparable to Phase 3, which covers all airports.
+
+| | Without weather | With weather |
+|---|---:|---:|
+| Mean time-ordered CV AUC (5 folds) | 0.648 | 0.669 |
+| Held-out test AUC (Jun–Jul) | 0.693 | 0.705 |
+| Precision at 10% flag rate (test) | 53.9% | 57.4% |
+| Base rate (test) | 28.5% | 28.5% |
+
+Weather improved every fold and the test set. The largest gain was in the late-December to February fold (+0.032 AUC), the season the no-weather model handled worst.
+
+**This is an upper bound.** The model used the weather *observed* at the departure hour. A real prediction made in advance would only have a forecast, which is less accurate. Only origin-airport weather was used.
+
+### Phase 5: the served model
+
+The API serves the **no-weather** gradient boosting model from Phase 3, retrained by `train_model.py` on Aug 2025 to May 2026 (5,688,277 flights). Its held-out Jun–Jul test AUC is 0.701, the same as in the notebook.
+
+I didn't serve the weather model because it needs the weather at departure time, and this project has no live weather or forecast feed to supply that when a prediction is requested. Serving it would mean either feeding it observed weather it can't have in advance, or using forecasts it was never trained or tested on.
+
+## How to run
+
+Requires Python 3.14 (the version in the Dockerfile) and, for step 4, Docker. Run every command from `Main/`.
+
+```bash
+# 0. Install the pipeline dependencies (API packages + notebooks/scripts)
+pip install -r requirements.txt duckdb pyarrow matplotlib scipy numpy jupyter
+
+# 1. Download 12 months of BTS data and the lookup tables into data/raw/ (re-runs skip finished files)
+python download.py
+
+# 2. Build the star schema: run 04_build_schema.ipynb (05 is the SQL analysis, optional)
+
+# 3. Train and save the model -> models/flight_delay_gb.joblib, models/model_info.json
+python train_model.py
+
+# 4. Build and run the API in Docker (the image copies models/, so run step 3 first)
+docker build -t flight-delay-api .
+docker run --rm -p 8080:8080 flight-delay-api
+
+# 5. In a second terminal: build the dashboard's lookup file, then start the dashboard
+python build_lookups.py
+pip install -r requirements-dashboard.txt
+streamlit run dashboard.py
+```
+
+The dashboard looks for the API at `http://127.0.0.1:8080`. Set `API_URL` to use a different address. A quick check that the API works:
+
+```bash
+curl -X POST http://127.0.0.1:8080/predict -H "Content-Type: application/json" \
+  -d '{"carrier_code":"AA","origin_airport":"ORD","dest_airport":"LGA","dep_hour":17,"distance":733,"day_of_week":6,"is_holiday":false}'
+```
+
+Optional:
+- **Phase 1:** put the BTS July 2026 CSV in `data/`, then run notebooks 01 to 03.
+- **Phase 4:** `python weather_download.py`, then run `07_weather.ipynb`.
+
+DuckDB allows only one writer at a time, so close other notebook kernels connected to `data/flights.duckdb` before running notebook 04. The scripts open it read-only.
 
 ## Project layout
 
-```
+```text
 Main/
-  01_explore.ipynb        Phase 1: load and inspect the raw July 2026 CSV
-  02_clean.ipynb          Phase 1: cleaning, delayed flag, save to Parquet
-  03_sql.ipynb            Phase 1: DuckDB load, SQL queries, plots
-  download.py             Phase 2: download 12 months of BTS data and lookup tables, with caching
-  04_build_schema.ipynb   Phase 2: build the star schema in DuckDB, sanity checks
-  05_sql_full.ipynb       Phase 2: full-data SQL analysis, holiday t-test, index benchmark
-  plots/                  saved figures
-  data/                   July 2026 CSV, Parquet, DuckDB file (not tracked)
-    raw/                  monthly CSVs and lookup tables from download.py (not tracked)
+  01_explore.ipynb          Phase 1: inspect the raw July 2026 CSV
+  02_clean.ipynb            Phase 1: cleaning and the delayed flag
+  03_sql.ipynb              Phase 1: DuckDB, SQL queries, plots
+  download.py               Phase 2: download 12 months of BTS data + lookup tables, with caching
+  04_build_schema.ipynb     Phase 2: build the DuckDB star schema, integrity checks
+  05_sql_full.ipynb         Phase 2: full-year SQL analysis, holiday t-test, index benchmark
+  06_model.ipynb            Phase 3: logistic regression vs. gradient boosting, held-out test
+  weather_download.py       Phase 4: match airports to NOAA stations, download hourly weather
+  07_weather.ipynb          Phase 4: weather join and with/without comparison
+  train_model.py            Phase 5: retrain and save the served model
+  app.py                    Phase 5: FastAPI app, POST /predict
+  Dockerfile                Phase 5: container for the API
+  requirements.txt          API dependencies (pinned)
+  build_lookups.py          Phase 5: airline/airport names and route distances -> models/lookups.json
+  dashboard.py              Phase 5: Streamlit page that calls the API
+  requirements-dashboard.txt  dashboard dependencies (pinned), kept out of the API image
+  plots/                    Phase 1 figures
+  data/                     CSVs, Parquet and flights.duckdb (not tracked)
+  models/                   saved model, model_info.json, lookups.json (not tracked; rebuilt by the scripts)
 ```
 
-## Run it
+## Limitations
 
-1. `pip install pandas pyarrow duckdb matplotlib scipy numpy`
-2. **Phase 1:** download the July 2026 file from BTS (Reporting Carrier On-Time Performance), put the CSV in `data/`, then run notebooks 01, 02, 03 in order.
-3. **Phase 2:**
-   1. `python download.py` (downloads into `data/raw/`; re-running skips files already there)
-   2. Run `04_build_schema.ipynb` to build the star schema.
-   3. Run `05_sql_full.ipynb`.
+- **Modest accuracy.** A test AUC of 0.70 ranks flights clearly better than chance, but almost half the flights in the top 10% still arrived on time. The features leave out most real causes of delay: weather, air-traffic congestion, and whether the incoming aircraft is already late.
+- **One year of data.** Each season appears only once, and the held-out test covers summer only (Jun–Jul), when the base rate is higher (26.3% vs. 20.7% in training).
+- **Arrived flights only.** The model predicts delay for flights that operate. It says nothing about cancellations or diversions.
+- **The weather result is an upper bound.** It used observed origin weather at the 30 busiest airports, not forecasts, destination weather or all airports.
+- **The holiday flag is narrow.** It marks only the federal holiday itself (observed date), not the busy travel days around it.
+- **No drift handling.** The model is trained once on Aug 2025 to May 2026 and isn't retrained as new months come out. Airports or airlines it never saw are encoded as "unknown".
 
-DuckDB allows only one program to write to `data/flights.duckdb` at a time, so close or restart any other notebook kernel connected to it before running 04.
+## Next steps
 
-## Roadmap
-
-1. ~~Base: clean a sample, DuckDB, SQL, plots~~
-2. ~~Multi-month download with caching, star schema (fact and dimension tables)~~
-3. Modeling: logistic regression, then gradient boosting with cross-validation; report AUC, precision at a fixed flag rate, and top delay drivers
-4. Join NOAA weather by airport and hour, measure the improvement
-5. Streamlit dashboard, tests, Docker
-
-Phases 1 and 2 are done. Items 3 to 5 are planned, not built.
+- **Tests:** unit tests for the date features and lookups, and an API contract test for `/predict`.
+- **CI:** run the tests and a Docker build on every push (for example with GitHub Actions).
+- **Deployment:** host the API and dashboard, add input validation (for example, `dep_hour` between 0 and 23), and add a health endpoint.
+- **Better features:** weather forecasts (not observed weather) and the late-arriving-aircraft signal.

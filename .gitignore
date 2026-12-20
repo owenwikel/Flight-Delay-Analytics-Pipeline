@@ -6,3 +6,5 @@ data/raw/
 data/raw/weather/
 # DuckDB's write-ahead log, created next to the .duckdb file while it's open
 *.duckdb.wal
+# Saved model and its info file from train_model.py (rebuild by running the script)
+models/
